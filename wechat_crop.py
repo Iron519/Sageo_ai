@@ -20,14 +20,22 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
+import re
+import sqlite3
+import subprocess # 调用外部命令行工具
 import time
+import unicodedata
 from dataclasses import dataclass
-from datetime import datetime
-from typing import Optional, Tuple
+from datetime import datetime, timedelta
+from typing import Optional, Tuple, List
 
 import numpy as np
 from PIL import Image
+
+try:
+    import cv2
+except Exception:
+    cv2 = None
 
 import log_util
 
@@ -37,38 +45,75 @@ log = log_util.get_logger("wechat_crop")
 # 参数
 # ============================================================
 
-# 窗口矩形检测
-EDGE_MIN_STRENGTH = 8.0
+# 聊天面板的边界检测
+# 左边界 —— 聊天面板与侧边栏（聊天列表）的分界线
+DIV_SEARCH_LO, DIV_SEARCH_HI = 0.10, 0.45    # 左边界搜索区间，介于微信窗口宽度的[0.1, 0.45]之间
+DIV_MIN_COVERAGE = 0.90                      # 搜索区间内，某一列如果从上到下有 >=0.95 的点都为边缘像素（相邻像素亮度差 > 1），才算候选分界线
 
-# 分栏检测
-DIV_SEARCH_LO, DIV_SEARCH_HI = 0.15, 0.45   # 分栏只可能落在窗口宽度的这个区间
-DIV_MIN_COVERAGE = 0.90                      # 竖线要 >=90% 的行都有边（排除局部边缘）
-DIV_MIN_STEP_Z = 1.5                         # 两侧亮度差 / 联合噪声（尺度无关）
+# 下边界 —— 与输入框的分界线，即输入框的上沿
+INPUT_SEARCH_LO, INPUT_SEARCH_HI = 0.45, 0.90  # 下边界搜索区间，介于微信窗口宽度的[0.45, 0.90]之间
+INPUT_PREFILTER_RATIO = 0.50                 # 粗筛：某一行的边缘像素之和，占聊天区的宽度 >= 0.5 才进入精筛
+INPUT_MIN_WIDTH_RATIO = 0.85                 # 精筛：某一行的连续边缘像素之和 >= 聊天区宽 85% 计为候选
+INPUT_EDGE_RATIO = 3.0                       # 该行与邻行的像素差均值需 >= 聊天页背景的像素差 3 倍
+INPUT_EDGE_MIN = 2.0                         # 如果是极暗背景，背景像素差可能极低（0.01），即便3倍也容易被噪声掩盖，所以设绝对值，该行的像素差必须 >= 2.0， 取两者中大者
+INPUT_CLUSTER_GAP = 4                        # 由于抗锯齿，边线可能占2～3像素，故将间距4以内的相邻候选行视为同一条边框
 
-# 输入框上沿检测
-INPUT_SEARCH_LO, INPUT_SEARCH_HI = 0.45, 0.92
-INPUT_MIN_WIDTH_RATIO = 0.85                 # 横边 >= 聊天区宽 85%
-INPUT_PREFILTER_RATIO = 0.30                 # 预筛：横边像素占比超过该值的行才细判
-INPUT_EMPTY_BAND = (6, 30)                   # 判"边下方是空白"的取样带
-INPUT_EMPTY_MAX = 0.55                       # 该带平均梯度低于此值视为空白
-INPUT_EDGE_RATIO = 3.0                       # 该行平均梯度 >= 背景中位数的倍数
-INPUT_EDGE_MIN = 2.0                         # 绝对下界，防极暗背景 0/0
-INPUT_CLUSTER_GAP = 4                        # 相邻候选行视为同一条边框
+# 上边界 —— 标题栏与消息区的分界线
+TITLE_SEARCH_LO, TITLE_SEARCH_HI = 0.05, 0.15  # 标题栏搜索区间，介于聊天区高度的[5%, 15%]之间（排除最顶部的页面边界线）
+TITLE_MIN_COVERAGE = 0.85                       # 搜索区间内，某一行的连续横边覆盖 >= 聊天区宽度 85% 才算候选分界线
 
-# 截图重试
+# 截图重试次数&间隔
 SHOT_RETRIES = 3
 SHOT_RETRY_DELAY = 0.6
 
-# 输出
+# 截图输出目录
 SCREENSHOTS_DIR = "screenshots"
-CACHE_PATH = os.path.join(SCREENSHOTS_DIR, ".layout_cache.json")
+CACHE_PATH = os.path.join(SCREENSHOTS_DIR, ".layout_cache.json")    # 以微信窗口的比例为键，缓存该比例对应的布局数据，如果窗口内部布局调整，校验机制会判定缓存失效，重新计算并更新，不会机械复用
 
 # OCR（Swift Vision）
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+# SQLite 数据库
+DB_PATH = os.path.join(HERE, "data", "wechat.db")
+
+# OCR（Swift Vision）
 OCR_SOURCE = os.path.join(HERE, "ocr_vision.swift")
 OCR_EXE = os.path.join(HERE, "ocr_vision")      # 编译产物（.gitignore 忽略）
 OCR_BUILD_TIMEOUT = 120
 OCR_RUN_TIMEOUT = 60
+
+# 气泡检测（在裁剪图里按气泡底色分割，只取气泡内文字）
+BUBBLE_BG_THR = 8         # 像素的RGB与背景色进行对比，存在大于8的颜色通道，即将该像素计为"非背景"，由相邻非背景像素构成的面积即为连通域
+BUBBLE_MIN_W_RATIO = 0.05 # 连通域的最小宽度需占聊天区宽度5%（排除文字笔画、图标）
+BUBBLE_MIN_ASPECT = 1.25  # 连通域的宽/高（气泡是宽扁的），排除近似正方形的头像
+BUBBLE_MIN_H_RATIO = 0.02 # 连通域的最小高度需占聊天区高度2%（排除系统提示条、分隔线）
+BUBBLE_MAX_H_RATIO = 0.75  # 连通域最高不超过聊天区的75%（排除图片），但可能会误筛小作文
+BUBBLE_MIN_FILL = 0.4     # 连通域的最低填充度：非背景像素/连通域像素总数（气泡与其中的文字会被计为同一个连通域，但文字可能与背景颜色相近，导致计为背景像素，所以取值没有特别激进）
+BUBBLE_CLIP_RATIO = 0.85  # 以页面内所有连通域的高度中位数为准，如果该连通域 <= 中位数×此值，则视为被裁/被遮的残缺气泡，丢弃
+
+# 高频内容白名单：这些简短日常口语不参与时间兜底更新（datetime 保持兜底值，不会被同 conversation 的带时间消息更新）
+# 去重逻辑与其他消息一致，仍按 (sender, text, datetime) 正常去重
+MSG_HIGH_FREQ_WHITELIST = {
+    "好", "好的", "好哒", "好的呀", "好嘞", "行", "行吧", "可以",
+    "嗯", "嗯嗯", "恩", "恩恩", "对", "对的", "是的", "收到",
+    "明白", "了解", "没问题", "OK", "ok", "Ok",
+    "哈哈", "哈哈哈", "哈哈哈哈", "呵呵", "嘿", "嘿嘿",
+    "额", "呃", "晚安", "早", "早安", "666",
+    "。", "..", "？", "！", "嗯好", "嗯行",
+}
+
+# 语音气泡：文字只有"时长"（含数字 + 引号/秒标，且无字母/汉字）→ 丢弃
+_VOICE_MARKS = '″"”\'′'
+
+
+def _is_voice(text: str) -> bool:
+    t = text.strip()
+    if not any(c.isdigit() for c in t):
+        return False
+    if not any(c in _VOICE_MARKS for c in t):
+        return False
+    rest = re.sub(r'[\d\s•·）)（(\[\]″"”\'′.,，:：\-]', '', t)
+    return rest == ""      # 去掉数字/符号后什么都不剩 = 只有时长
 
 
 # ============================================================
@@ -81,7 +126,6 @@ class WindowInfo:
     top: int
     right: int
     bottom: int
-    source: str = "image"
 
     @property
     def width(self) -> int:
@@ -117,7 +161,7 @@ class Layout:
 
 
 # ============================================================
-# 图像与梯度
+# 图像与像素差
 # ============================================================
 
 def load_gray(img) -> Tuple[np.ndarray, Tuple[int, int]]:
@@ -132,8 +176,6 @@ def alpha_bbox(img, thr: int = 250):
     `screencapture -l` 默认**带窗口阴影**，输出是 RGBA：
     窗口本体 alpha=255，阴影是 alpha 渐变的黑色。PIL 的 convert("RGB")
     会把 alpha 直接丢掉 —— 阴影就变成纯黑，于是：
-      * detect_window 在图像最外圈找到的"边框"全是黑的（梯度 0），
-        误判成 source="full"，把整张画布（含阴影）当成窗口；
       * find_input_top 的 chat 切片里混进右侧那条黑边，
         方差被抬高，z 分数塌掉 → 输入框检测失败 → 误判成 broadcast。
     所以必须先用 alpha 把窗口本体切出来，再算几何。
@@ -155,15 +197,13 @@ def alpha_bbox(img, thr: int = 250):
 def prepare(img):
     """把截图规整成"窗口本体的 RGB 图"。
 
-    返回 (rgb_img, window)。window 已知时直接用，省掉再次边缘检测 ——
-    圆角处的残余透明像素会被压成黑点，让 detect_window 把 top 判成 7 而不是 0。
+    返回 (rgb_img, window)。去掉透明阴影后坐标系归零。
     """
+    rgb = img.convert("RGB")
     bb = alpha_bbox(img)
     if bb:
-        img = img.crop(bb)
-        rgb = img.convert("RGB")
-        return rgb, WindowInfo(0, 0, rgb.size[0], rgb.size[1], source="alpha")
-    return img.convert("RGB"), None
+        rgb = img.crop(bb).convert("RGB")
+    return rgb, WindowInfo(0, 0, rgb.size[0], rgb.size[1])
 
 
 def _diffs(g: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -172,53 +212,6 @@ def _diffs(g: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
 
 def _col_energy(g: np.ndarray, dx: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     return dx.mean(axis=0), (dx > 1.0).mean(axis=0)
-
-
-def _step_z(a: np.ndarray, b: np.ndarray, floor: float = 1.0) -> float:
-    """两块区域的平均亮度差 / 联合噪声（z 分数）。
-
-    尺度无关：浅色 (240 vs 250)、深色 (30 vs 45)、任意配色下判据一致。
-    floor 只是噪声下界，防止纯色区域 0/0；它限制的是"噪声估计"，不是"台阶大小"。
-    """
-    diff = abs(float(a.mean()) - float(b.mean()))
-    sigma = max(float(np.sqrt((a.var() + b.var()) / 2.0)), floor)
-    return diff / sigma
-
-
-# ============================================================
-# 窗口矩形
-# ============================================================
-
-def detect_window(img, g=None) -> WindowInfo:
-    """窗口截图的矩形。截图本身即窗口时（screencapture -l）返回整幅图。"""
-    if g is None:
-        g, _ = load_gray(img)
-    H, W = g.shape
-    dx, dy = _diffs(g)
-    E = dx.mean(axis=0)
-    R = dy.mean(axis=1)
-
-    m, m2 = max(2, int(W * 0.02)), max(2, int(H * 0.02))
-    left = int(np.argmax(E[:m]))
-    right = int(W - 1 - np.argmax(E[::-1][:m]))
-    top = int(np.argmax(R[:m2]))
-    bottom = int(H - 1 - np.argmax(R[::-1][:m2]))
-
-    # 边框太弱 → 不是带边框的整屏图，直接当整幅窗口
-    if E[left] < EDGE_MIN_STRENGTH or R[top] < EDGE_MIN_STRENGTH:
-        return WindowInfo(0, 0, W, H, source="full")
-
-    # 真窗框一定贴边缘；最强边离边缘太远说明抓到的是内容（如输入框底边），退回图像边缘
-    tol_x, tol_y = max(3, int(W * 0.008)), max(3, int(H * 0.008))
-    if left > tol_x:
-        left = 0
-    if W - 1 - right > tol_x:
-        right = W
-    if top > tol_y:
-        top = 0
-    if H - 1 - bottom > tol_y:
-        bottom = H
-    return WindowInfo(left, top, right, bottom, source="edges")
 
 
 # ============================================================
@@ -236,46 +229,36 @@ def _longest_run(row: np.ndarray) -> int:
 
 
 def find_divider(g, win: WindowInfo, dx) -> int:
+    """找左栏与聊天区的分界竖线。
+
+    判据：满高覆盖率 >= DIV_MIN_COVERAGE（竖线贯穿全高，排除头像/气泡/文字的局部边缘），
+    在多条满高边里取**能量最强**的一条。
+
+    为什么不再用"左右亮度台阶"：浅色主题下侧栏与聊天区背景几乎同色（都是近白），
+    中间只有一条细线，左右均值差≈0 → 台阶判据会把真实分栏误杀。
+    而"满高覆盖率 + 强列能量"在浅色/深色下都成立（细线在浅色里同样是满高强边缘）。
+    """
     E, cov = _col_energy(g, dx)
     lo = win.left + int(win.width * DIV_SEARCH_LO)
     hi = min(win.left + int(win.width * DIV_SEARCH_HI), E.shape[0] - 3)
-    seg = E[lo:hi]
-    # 台阶只在"输入框以上的纯背景"行上量，避免下沿输入区/气泡污染
-    top_rows = max(1, win.top + int(win.height * INPUT_SEARCH_LO))
-
-    for x in np.argsort(seg)[::-1][:60]:
-        col = lo + int(x)
-        if cov[col] < DIV_MIN_COVERAGE:
-            continue
-        left = g[:top_rows, max(0, col - 6): col - 1]
-        right = g[:top_rows, col + 2: col + 7]
-        if left.size == 0 or right.size == 0:
-            continue
-        if _step_z(left, right) < DIV_MIN_STEP_Z:
-            continue
-        return col
-    raise RuntimeError("未找到分栏边界（截图不含左栏 / 窗口被裁剪 / 非微信界面）")
+    cols = [c for c in range(lo, hi) if cov[c] >= DIV_MIN_COVERAGE]
+    if not cols:
+        raise RuntimeError("聊天列表栏宽度异常，请拖动至窗口左侧。")
+    return max(cols, key=lambda c: E[c])
 
 
 def find_input_top(g, win: WindowInfo, divider_x: int, dy) -> int:
     """找输入框上沿。
 
-    关键教训：微信的输入框**边框是一条 1~2px 的亮线，不是一道台阶**。
-    实测（2128×1484）：边框行均值 50.6/52.6，而它上下两侧都是 30.3 ——
-    也就是说 up/dn 两块的均值差 ≈ 0，任何"台阶"判据（绝对差或 z 分数）都会失守。
-    真正的信号是**该行的横向梯度特别强**（R=20.3，背景中位数 0.47，43 倍）。
-
-    所以判据改成：
       1) 该行有一条 >= 聊天区宽 85% 的连续横边
       2) 下方是空白带（排除宽图片消息）
       3) 该行平均梯度 >= 背景中位数 × INPUT_EDGE_RATIO
-    并且先把相邻候选行（同一条边框的上下沿）聚成一簇，取簇内梯度最强的一行，
-    避免落在边框下面那一行（那里只剩抗锯齿残影）。
+    并且先把相邻候选行（同一条边框的上下沿）聚成一簇，取簇内梯度最强的一行，避免落在边框下面那一行（那里只剩抗锯齿残影）。
     """
     chat_l, chat_r = divider_x + 2, win.right - 2
     chat_w = chat_r - chat_l
     if chat_w <= 50:
-        raise RuntimeError("聊天区宽度异常")
+        raise RuntimeError("聊天列表栏宽度异常，请拖动至窗口左侧。")
 
     y_lo = win.top + int(win.height * INPUT_SEARCH_LO)
     y_hi = min(win.top + int(win.height * INPUT_SEARCH_HI), dy.shape[0] - 1)
@@ -286,7 +269,7 @@ def find_input_top(g, win: WindowInfo, divider_x: int, dy) -> int:
     rowsum = (band > 1.0).sum(axis=1)
     cand = [y for y in range(y_hi, y_lo, -1) if rowsum[y] > INPUT_PREFILTER_RATIO * chat_w]
     if not cand:
-        raise RuntimeError("未找到输入框上沿（输入框不在视野 / 公众号类无输入框界面）")
+        raise RuntimeError("未找到输入框，请切换到聊天页面。")
 
     # 相邻候选行 = 同一条边框，聚成一簇（cand 从下往上，天然降序）
     clusters, cur = [], [cand[0]]
@@ -298,19 +281,15 @@ def find_input_top(g, win: WindowInfo, divider_x: int, dy) -> int:
             cur = [y]
     clusters.append(cur)
 
-    for cl in clusters:                      # 从下往上：输入框一定最靠下
+    for cl in clusters:                      # 从下往上：输入框一定位于下方
         lo, hi = min(cl), max(cl)
         y = lo + int(np.argmax(R[lo:hi + 1]))   # 该边框上梯度最强的一行
         if _longest_run(band[y] > 1.0) < INPUT_MIN_WIDTH_RATIO * chat_w:
             continue
-        a0, a1 = INPUT_EMPTY_BAND
-        y0, y1 = y + a0, min(y + a1, dy.shape[0])
-        if y1 <= y0 or float(band[y0:y1].mean()) > INPUT_EMPTY_MAX:
-            continue
         if R[y] < max(INPUT_EDGE_RATIO * bg_med, INPUT_EDGE_MIN):
             continue
         return y
-    raise RuntimeError("未找到输入框上沿（输入框不在视野 / 公众号类无输入框界面）")
+    raise RuntimeError("未找到输入框，请切换到聊天页面。")
 
 
 def safe_detect(img, window: Optional[WindowInfo] = None, g=None):
@@ -318,18 +297,14 @@ def safe_detect(img, window: Optional[WindowInfo] = None, g=None):
     if g is None:
         g, _ = load_gray(img)
     dx, dy = _diffs(g)
-    win = window or detect_window(img)
+    win = window
 
-    sidebar = True
-    try:
-        div = find_divider(g, win, dx)
-    except RuntimeError:
-        div, sidebar = win.left, False          # 侧边栏折叠：聊天区占满全宽
+    div = find_divider(g, win, dx)
 
     try:
         inp = find_input_top(g, win, div, dy)
     except RuntimeError as e:
-        return None, ("broadcast" if sidebar else "error"), str(e)
+        return None, "broadcast", str(e)
     return Layout(win, div, inp, method="detect"), "chat", "ok"
 
 
@@ -340,8 +315,7 @@ def layout_from_profile(img, profile: dict, window: WindowInfo) -> Layout:
 
 
 def validate(layout: Layout, g) -> bool:
-    """校验缓存布局是否仍适用于当前画面（含"输入框仍存在"检查，
-    防止把公众号等无输入框页面误当成聊天）。"""
+    """校验缓存布局是否仍适用于当前画面。"""
     win = layout.window
     if (win.right - layout.divider_x) < 0.35 * win.width:
         return False
@@ -350,10 +324,11 @@ def validate(layout: Layout, g) -> bool:
     if layout.divider_x <= win.left or layout.input_top_y >= win.bottom:
         return False
     x = layout.divider_x
-    if x - 6 < 0 or x + 7 > g.shape[1]:
+    if x + 1 >= g.shape[1]:
         return False
-    top_rows = max(1, win.top + int(win.height * INPUT_SEARCH_LO))
-    if _step_z(g[:top_rows, x - 6:x - 1], g[:top_rows, x + 2:x + 7]) < DIV_MIN_STEP_Z:
+    # 分栏竖线仍在：该列仍是满高强边缘（浅/深主题通用，不用亮度台阶）
+    dcol = np.abs(g[:, x + 1] - g[:, x])
+    if (dcol > 1.0).mean() < DIV_MIN_COVERAGE:
         return False
     # 输入框上沿是否仍在（缓存只对"确实是聊天会话"的页面成立）
     y = layout.input_top_y
@@ -395,10 +370,154 @@ def save_cache(path: str, cache: dict) -> None:
         json.dump(cache, f, indent=2, ensure_ascii=False)
 
 
+# ============================================================
+# SQLite 持久化
+# ============================================================
+
+_DB_SCHEMA = """
+CREATE TABLE IF NOT EXISTS messages (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    contact  TEXT,
+    seq      INTEGER,
+    sender   TEXT,
+    text     TEXT,
+    datetime TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_messages_contact ON messages(contact);
+CREATE INDEX IF NOT EXISTS idx_messages_order ON messages(contact, seq);
+CREATE INDEX IF NOT EXISTS idx_messages_dedup ON messages(contact, sender, text, datetime);
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);
+"""
+
+
+def normalize_text(s: Optional[str]) -> Optional[str]:
+    """NFKC 归一化（全角转半角）。用于 sender/text，保留空格。"""
+    if s is None:
+        return None
+    return unicodedata.normalize("NFKC", s)
+
+
+def normalize_contact(s: Optional[str]) -> Optional[str]:
+    """昵称归一化：NFKC + 去除所有空格（含全角空格）。
+    昵称中的空格无语义意义，OCR 常导致空格差异。"""
+    if s is None:
+        return None
+    return unicodedata.normalize("NFKC", s).replace(" ", "").replace("\u3000", "")
+
+
+def db_connect() -> sqlite3.Connection:
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    conn = sqlite3.connect(DB_PATH)
+    conn.executescript(_DB_SCHEMA)
+    conn.commit()
+    return conn
+
+
+def db_get_cached_median_h() -> Optional[int]:
+    """从 meta 表读取上次检测的 bubble_median_h。"""
+    conn = db_connect()
+    row = conn.execute("SELECT value FROM meta WHERE key = 'bubble_median_h'").fetchone()
+    conn.close()
+    return int(row[0]) if row else None
+
+
+def db_save_messages(contact: Optional[str], bubble_median_h: Optional[int],
+                     messages: list):
+    """消息级去重写入。返回 (contact, new_count, upgraded_count)。
+
+    去重规则：
+    1. (sender, text, datetime) 完全匹配 → 跳过
+    2. (sender, text) 匹配，旧为兜底时间（无":"），新为精确时间（有":"），
+       且 yyyy/mm/dd hh 一致 → UPDATE 旧记录为精确时间
+    3. 其余情况 → 作为新消息插入，seq = 该 contact 当前最大 seq + 1
+
+    同 contact 联动更新：某条消息被升级为精确时间后，同 contact 下
+    所有非白名单的兜底消息（相同 yyyy/mm/dd hh）也更新为该精确时间。
+    """
+    conn = db_connect()
+    contact = normalize_contact(contact)
+
+    # 持久化 bubble_median_h
+    if bubble_median_h is not None:
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('bubble_median_h', ?)",
+            (str(bubble_median_h),)
+        )
+
+    # 加载该 contact 已有消息，建立 (sender, text) -> [(id, datetime)] 索引
+    existing = {}
+    if contact:
+        for mid, sender, text, dt in conn.execute(
+            "SELECT id, sender, text, datetime FROM messages WHERE contact = ?",
+            (contact,)
+        ):
+            key = (normalize_text(sender), normalize_text(text))
+            existing.setdefault(key, []).append((mid, dt))
+
+    new_messages = []
+    updated_records = []  # (id, new_datetime)
+
+    for m in messages:
+        key = (normalize_text(m.get("sender")), normalize_text(m.get("text")))
+        dt = m.get("datetime")
+
+        if key in existing:
+            matched = False
+            for eid, edt in existing[key]:
+                if edt == dt:
+                    matched = True           # 完全匹配 → 跳过
+                    break
+                if edt and dt and ":" not in edt and ":" in dt and edt[:10] == dt[:10]:
+                    updated_records.append((eid, dt))  # 时间升级（同日兜底→精确）
+                    matched = True
+                    break
+            if not matched:
+                new_messages.append(m)
+        else:
+            new_messages.append(m)
+
+    # 时间升级
+    for eid, new_dt in updated_records:
+        conn.execute("UPDATE messages SET datetime = ? WHERE id = ?", (new_dt, eid))
+
+    # 联动更新：同 contact 下同日的兜底消息也升级为精确时间
+    if updated_records and contact:
+        day_prefix = updated_records[0][1][:10]
+        for mid, mtext, mdt in conn.execute(
+            "SELECT id, text, datetime FROM messages WHERE contact = ?", (contact,)
+        ):
+            if mtext in MSG_HIGH_FREQ_WHITELIST:
+                continue
+            if mdt and ":" not in mdt and mdt[:10] == day_prefix:
+                conn.execute("UPDATE messages SET datetime = ? WHERE id = ?",
+                             (updated_records[0][1], mid))
+
+    # 插入新消息：seq 接续该 contact 当前最大值
+    if new_messages and contact:
+        max_seq = conn.execute(
+            "SELECT COALESCE(MAX(seq), -1) FROM messages WHERE contact = ?", (contact,)
+        ).fetchone()[0]
+        for i, m in enumerate(new_messages):
+            conn.execute(
+                "INSERT INTO messages (contact, seq, sender, text, datetime) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (contact, max_seq + 1 + i,
+                 normalize_text(m.get("sender")), normalize_text(m.get("text")),
+                 m.get("datetime")),
+            )
+
+    conn.commit()
+    conn.close()
+    return contact, len(new_messages), len(updated_records)
+
+
 def analyze(img, window: Optional[WindowInfo] = None):
     """定位聊天面板。返回 (layout|None, kind, reason, method)。"""
     g, _ = load_gray(img)
-    win = window or detect_window(img, g=g)
+    win = window
     key = cache_key(win)
     cache = load_cache(CACHE_PATH)
 
@@ -421,7 +540,7 @@ def analyze(img, window: Optional[WindowInfo] = None):
 # 截图
 # ============================================================
 
-def get_wechat_window_id() -> Optional[Tuple[int, dict]]:
+def get_wechat_window_id() -> Optional[List[Tuple[int, dict]]]:
     try:
         from Quartz import (CGWindowListCopyWindowInfo, kCGWindowListOptionAll,
                             kCGNullWindowID)
@@ -439,32 +558,40 @@ def get_wechat_window_id() -> Optional[Tuple[int, dict]]:
         if wid is None or layer != 0:
             continue
         area = float(bounds.get("Width", 0)) * float(bounds.get("Height", 0))
-        cands.append((area, wid, bounds))
+        if area < 10000:
+            continue
+        title = w.get("kCGWindowName", "") or ""
+        onscreen = w.get("kCGWindowIsOnscreen", False)
+        cands.append((onscreen, area, wid, bounds, title))
     if not cands:
         return None
-    cands.sort(key=lambda t: t[0], reverse=True)
-    _, wid, bounds = cands[0]
-    return wid, bounds
+    primary = [c for c in cands if c[4] == "微信"]
+    if primary:
+        primary.sort(key=lambda t: (t[0], t[1]), reverse=True)
+        return [(c[2], c[3]) for c in primary]
+    cands.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    return [(c[2], c[3]) for c in cands]
 
 
 def screenshot_wechat(output_path: str) -> None:
     result = get_wechat_window_id()
     if result is None:
-        raise RuntimeError("未找到微信窗口，请确保微信已打开且未最小化")
-    wid, _ = result
-
-    cmd = ["screencapture", "-l", str(wid), "-o", "-x", output_path]
-    for attempt in range(1, SHOT_RETRIES + 1):
-        try:
-            subprocess.run(cmd, capture_output=True, timeout=10)
-        except Exception:
-            pass
-        if os.path.exists(output_path) and os.path.getsize(output_path) >= 1000:
-            return
-        if attempt < SHOT_RETRIES:
-            time.sleep(SHOT_RETRY_DELAY * attempt)
-    raise RuntimeError("截图失败（可能需要在‘系统设置→屏幕录制’中授权）")
-
+        raise RuntimeError("未找到微信窗口，请确保微信已打开。")
+    for wid, _ in result:
+        cmd = ["screencapture", "-l", str(wid), "-o", "-x", output_path]
+        for attempt in range(1, SHOT_RETRIES + 1):
+            try:
+                subprocess.run(cmd, capture_output=True, timeout=10)
+            except Exception:
+                pass
+            if os.path.exists(output_path) and os.path.getsize(output_path) >= 1000:
+                _arr = np.asarray(Image.open(output_path).convert("RGB"))
+                if _arr.max(axis=2).max() - _arr.min(axis=2).min() > 10:
+                    return
+                break
+            if attempt < SHOT_RETRIES:
+                time.sleep(SHOT_RETRY_DELAY * attempt)
+    raise RuntimeError("截图失败（可能需要在'系统设置→屏幕录制'中授权，或微信窗口未正常显示）")
 
 # ============================================================
 # OCR（调用 Swift Vision 工具）
@@ -486,7 +613,8 @@ def ensure_ocr_exe() -> str:
 
 
 def ocr_image(image_path: str) -> dict:
-    """对图片做 OCR，返回 {imageWidth, imageHeight, blockCount, blocks:[...]}。"""
+    """对图片做 OCR，返回 {imageWidth, imageHeight, blockCount, blocks:[...]}。
+    Swift 端已对文本做字符级过滤（去除表情icon误识别的乱码字符）。"""
     exe = ensure_ocr_exe()
     r = subprocess.run([exe, image_path],
                        capture_output=True, text=True, timeout=OCR_RUN_TIMEOUT)
@@ -496,6 +624,263 @@ def ocr_image(image_path: str) -> dict:
         return json.loads(r.stdout)
     except json.JSONDecodeError as e:
         raise RuntimeError(f"OCR 输出解析失败: {e}")
+
+
+def find_title_bottom(img) -> int:
+    """在裁剪图中检测标题栏与消息区的横向分界线，返回该线 y 坐标。
+
+    标题栏底部有一条横贯聊天区的细线（与输入框上沿同理），
+    在裁剪图顶部 1%~15% 范围内搜索覆盖率 >= 85% 的强横边。
+    找不到时返回 int(H*0.07)（保守估算，确保标题栏不被纳入消息区）。
+    """
+    g, (W, H) = load_gray(img)
+    dy = np.abs(np.diff(g, axis=0, append=g[-1:]))
+    lo = int(H * TITLE_SEARCH_LO)
+    hi = int(H * TITLE_SEARCH_HI)
+    for y in range(lo, hi):
+        if _longest_run(dy[y] > 1.0) >= TITLE_MIN_COVERAGE * W:
+            return y
+    return int(H * 0.07)
+
+
+def extract_bubbles(img, ocr: dict, cached_median_h: Optional[int] = None) -> Tuple[list, Optional[int], int]:
+    """只提取"对话气泡内"的文字，同一气泡内无论几行都合并成一句。
+
+    做法：从像素里按"与背景色的差异"分割出气泡连通域（宽扁矩形），
+    再把每个 OCR 文字块归到它所在的气泡里；落在背景上的文字（标题、
+    时间戳、群昵称、系统提示、引用卡片）没有气泡连通域 → 自动排除。
+
+    返回 (messages, median_h, title_y)。messages 按 y 排序；median_h 供缓存复用；title_y 为标题栏底部 y 坐标。
+    """
+    if cv2 is None or not ocr.get("blocks"):
+        _, (iw, ih) = load_gray(img)
+        return [], cached_median_h, int(ih * 0.07)
+    a = np.asarray(img.convert("RGB")).astype(np.int16)
+    H, W = a.shape[:2]
+
+    # 估背景色：量化到 8 级取主色桶，再取该桶像素均值（聊天背景是纯色大片）
+    q = (a // 8) * 8
+    cols, cnts = np.unique(q.reshape(-1, 3), axis=0, return_counts=True)
+    dom = cols[cnts.argmax()]
+    bg = a[np.all(np.abs(a - dom) <= 8, axis=2)].mean(axis=0)
+
+    # 非背景掩码 + 连通域
+    mask = (np.abs(a - bg).max(axis=2) > BUBBLE_BG_THR).astype(np.uint8)
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+
+    min_w = int(W * BUBBLE_MIN_W_RATIO)
+    min_h = int(H * BUBBLE_MIN_H_RATIO)
+    title_y = find_title_bottom(img)
+    bubbles = {}
+    for i in range(1, n):
+        x, y, w, h, area = stats[i]
+        if w < min_w:                                continue
+        if w < BUBBLE_MIN_ASPECT * h:                 continue   # 排除近方形头像
+        if h < min_h or h > BUBBLE_MAX_H_RATIO * H: continue
+        if area < BUBBLE_MIN_FILL * w * h:            continue   # 排除稀疏散点
+        if y < title_y:                               continue   # 顶部标题栏区域
+        bubbles[i] = (int(x), int(y), int(w), int(h))
+
+    # 把每个文字块归到覆盖它最多的气泡
+    groups = {}
+    for b in ocr["blocks"]:
+        bx, by, bw, bh = b["x"], b["y"], b["width"], b["height"]
+        reg = lab[max(0, by):by + bh, max(0, bx):bx + bw]
+        ids = reg[reg > 0]
+        if ids.size == 0:
+            continue
+        vals, ct = np.unique(ids, return_counts=True)
+        cand = [(v, c) for v, c in zip(vals, ct) if v in bubbles]
+        if not cand:
+            continue
+        lid = max(cand, key=lambda t: t[1])[0]
+        groups.setdefault(lid, []).append((b["y"], b["x"], b["text"]))
+
+    # 排除没有文字块的连通域（图片/卡片/语音等非文字气泡），不参与中位数计算
+    bubbles = {i: b for i, b in bubbles.items() if i in groups}
+
+    # 残缺过滤：用缓存的中位高度（稳定值）判断残缺气泡
+    if bubbles:
+        if cached_median_h:
+            med_h = float(cached_median_h)
+        else:
+            all_h = [h for _, _, _, h in bubbles.values()]
+            med_h_all = float(np.median(all_h))
+            normal_h = [h for h in all_h if h <= med_h_all * 1.5]
+            med_h = float(np.median(normal_h)) if normal_h else med_h_all
+        clip_thr = BUBBLE_CLIP_RATIO * med_h
+        for i, (x, y, w, h) in list(bubbles.items()):
+            if h < clip_thr:                                        # 偏矮 → 残缺气泡
+                del bubbles[i]
+
+    # 缓存中位高度供下次使用
+    median_h = None
+    if bubbles:
+        median_h = int(np.median([h for _, _, _, h in bubbles.values()]))
+
+    msgs = []
+    for lid, (x, y, w, h) in bubbles.items():
+        items = sorted(groups.get(lid, []))
+        if not items:
+            continue
+        text = "".join(t for _, _, t in items)        # 同气泡多行合并成一句
+        if _is_voice(text):                           # 语音气泡（只有时长）→ 丢弃
+            continue
+        side = "right" if (x + w / 2) > W / 2 else "left"
+        msgs.append({"side": side, "text": text,
+                     "x": x, "y": y, "width": w, "height": h})
+    msgs.sort(key=lambda m: m["y"])
+    return msgs, median_h, title_y
+
+
+# ============================================================
+# 会话装配：标题→昵称，居中时间戳→下方消息的发送时间
+# ============================================================
+
+_WEEKDAY = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "日": 6, "天": 6}
+
+
+def _mk(date, hh, mm) -> datetime:
+    return datetime(date.year, date.month, date.day, int(hh), int(mm), 0)
+
+
+def parse_wechat_time(text: str, today) -> Optional[datetime]:
+    """把微信的时间戳文字解析成 datetime（以 today 为准换算相对日期）。
+
+    支持：今天/昨天/前天 HH:MM、星期X/周X HH:MM、YYYY年M月D日 HH:MM、
+    M月D日 HH:MM、YYYY/M/D HH:MM、M-D HH:MM、纯 HH:MM（=今天）。
+    星期几取"今天之前最近的那一天"（同星期则算上周）。
+    """
+    t = text.strip().replace("　", " ")
+
+    m = re.search(r'(今天|昨天|前天)\s*(\d{1,2}):(\d{2})', t)
+    if m:
+        base = today
+        if m.group(1) == "昨天":
+            base = today - timedelta(days=1)
+        elif m.group(1) == "前天":
+            base = today - timedelta(days=2)
+        return _mk(base, m.group(2), m.group(3))
+
+    m = re.search(r'(?:星期|周)\s*([一二三四五六日天])\s*(\d{1,2}):(\d{2})', t)
+    if m:
+        target = _WEEKDAY[m.group(1)]
+        delta = (today.weekday() - target) % 7
+        if delta == 0:
+            delta = 7                      # 同星期 → 上周
+        return _mk(today - timedelta(days=delta), m.group(2), m.group(3))
+
+    m = re.search(r'(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日\s*(\d{1,2}):(\d{2})', t)
+    if m:
+        return _mk(datetime(int(m[1]), int(m[2]), int(m[3])).date(), m[4], m[5])
+
+    m = re.search(r'(\d{1,2})\s*月\s*(\d{1,2})\s*日\s*(\d{1,2}):(\d{2})', t)
+    if m:
+        d = datetime(today.year, int(m[1]), int(m[2])).date()
+        if d > today:
+            d = datetime(today.year - 1, int(m[1]), int(m[2])).date()
+        return _mk(d, m[3], m[4])
+
+    m = re.search(r'(\d{4})[/-](\d{1,2})[/-](\d{1,2})\s+(\d{1,2}):(\d{2})', t)
+    if m:
+        return _mk(datetime(int(m[1]), int(m[2]), int(m[3])).date(), m[4], m[5])
+
+    m = re.search(r'(?<!\d)(\d{1,2})[/-](\d{1,2})\s+(\d{1,2}):(\d{2})', t)
+    if m:
+        d = datetime(today.year, int(m[1]), int(m[2])).date()
+        if d > today:
+            d = datetime(today.year - 1, int(m[1]), int(m[2])).date()
+        return _mk(d, m[3], m[4])
+
+    m = re.fullmatch(r'(\d{1,2}):(\d{2})', t)
+    if m:
+        return _mk(today, m[1], m[2])
+
+    return None
+
+
+def find_title(ocr: dict, W: int, H: int, title_y: int = 0) -> Optional[str]:
+    """标题栏文字（裁剪图分界线以上的最上方文字块）。
+
+    title_y 为标题栏底部 y 坐标（由 find_title_bottom 检测，兜底 H*0.07）；
+    title_y=0 仅在无 OCR 数据时出现，此时退回 H*0.07 估算。
+    """
+    band = title_y if title_y > 0 else int(H * 0.07)
+    cands = [b for b in ocr.get("blocks", []) if b["y"] < band and b["x"] < W * 0.45]
+    if not cands:
+        return None
+    cands.sort(key=lambda b: (b["y"], -b["width"]))
+    return cands[0]["text"].strip()
+
+
+def extract_conversation(img, ocr: dict, today=None, cached_median_h: Optional[int] = None) -> Tuple[dict, Optional[int]]:
+    """在气泡消息基础上，补上：联系人(标题) 与 每条消息的发送时间。
+
+    时间取"该消息上方最近的一个居中时间戳"（微信里时间戳在其下方消息之前）。
+    返回 {"contact": str|None, "messages": [{..., "datetime": "yyyy/mm/dd hh:mm:ss"|None}]}
+    """
+    if today is None:
+        today = datetime.now().date()
+    W = ocr.get("imageWidth") or img.size[0]
+    H = ocr.get("imageHeight") or img.size[1]
+
+    messages, median_h, title_y = extract_bubbles(img, ocr, cached_median_h=cached_median_h)
+    contact = find_title(ocr, W, H, title_y=title_y)
+
+    center = W / 2
+    stamps = []
+    for b in ocr.get("blocks", []):
+        mid = b["x"] + b["width"] / 2
+        if abs(mid - center) > W * 0.12:          # 只看居中的（时间戳居中）
+            continue
+        dt = parse_wechat_time(b["text"], today)
+        if dt is not None:
+            stamps.append((b["y"], dt))
+    stamps.sort()
+
+    for m in messages:
+        chosen = None
+        for sy, dt in stamps:
+            if sy < m["y"]:                        # 该消息上方的最近时间戳
+                chosen = dt
+            else:
+                break
+        m["datetime"] = chosen.strftime("%Y/%m/%d %H:%M") if chosen else None
+        # 发送方：我 = "我"；对方 = 标题昵称（无标题则退回“对方”）
+        m["sender"] = "我" if m["side"] == "right" else (contact or "对方")
+
+    return {"contact": contact, "messages": messages}, median_h
+
+
+def apply_time_fallback(messages: list, screenshot_ts: str) -> None:
+    """对消息列表就地补充兜底时间。
+
+    规则：
+    1. 如果消息已有精确时间（datetime 含 ":"），保持不变
+    2. 如果消息 datetime 为 None：
+       - 截图中有任意消息带精确时间 → 取其 "yyyy/mm/dd hh" 作为兜底
+       - 截图中无任何精确时间 → 用截图时间 screenshot_ts 的 "yyyy/mm/dd hh" 作为兜底
+    3. 兜底时间格式为 "yyyy/mm/dd hh"（无冒号），区别于精确时间 "yyyy/mm/dd hh:mm"
+    4. 白名单消息同样填入兜底时间（去重需要），但不参与后续联动更新
+    """
+    # 找到第一个有精确时间的消息，提取 yyyy/mm/dd hh
+    fallback_prefix = None
+    for m in messages:
+        dt = m.get("datetime")
+        if dt and ":" in dt:
+            fallback_prefix = dt[:13]  # "yyyy/mm/dd hh"
+            break
+
+    # 截图中无任何精确时间 → 用截图时间兜底
+    if fallback_prefix is None:
+        # screenshot_ts 格式: "yyyyMMdd_HHMMSS"
+        dt_obj = datetime.strptime(screenshot_ts, "%Y%m%d_%H%M%S")
+        fallback_prefix = dt_obj.strftime("%Y/%m/%d %H")
+
+    # 给所有 None 的消息填入兜底时间
+    for m in messages:
+        if m.get("datetime") is None:
+            m["datetime"] = fallback_prefix
 
 
 # ============================================================
@@ -509,58 +894,75 @@ def main() -> int:
     out_path = os.path.join(SCREENSHOTS_DIR, f"wechat_{ts}_chat.png")
 
     try:
-        # 1) 截图
-        log.info("截图微信窗口 …")
-        screenshot_wechat(raw_path)
-        img = Image.open(raw_path)
-        img.load()
-        img, win_hint = prepare(img)   # 去掉透明阴影，坐标系归零
-        # 2) 定位
-        lay, kind, reason, method = analyze(img, window=win_hint)
-    except RuntimeError as e:
-        log.error("%s", e)
-        return 1
-    except Exception as e:
-        log.exception("未预期错误: %s", e)
-        return 1
+        try:
+            # 1) 截图
+            log.info("截图微信窗口 …")
+            screenshot_wechat(raw_path)
+            img = Image.open(raw_path)
+            img.load()
+            img, win_hint = prepare(img)   # 去掉透明阴影，坐标系归零
+            # 2) 定位
+            lay, kind, reason, method = analyze(img, window=win_hint)
+        except RuntimeError as e:
+            log.error("%s", e)
+            return 1
+        except Exception as e:
+            log.exception("未预期错误: %s", e)
+            return 1
 
-    if lay is None:
-        if kind == "broadcast":
-            log.warning("当前不是普通聊天会话（公众号/服务号等），未裁剪")
-        else:
-            log.error("定位失败：%s", reason)
+        if lay is None:
+            if kind == "broadcast":
+                log.warning("当前不是聊天页面，请切换。")
+            else:
+                log.error("定位失败：%s", reason)
+                return 1
+            return 0
+
+        # 3) 裁剪
+        try:
+            cropped = img.convert("RGB").crop(lay.crop_box())
+            cropped.save(out_path)
+        except Exception as e:
+            log.error("裁剪保存失败: %s", e)
+            return 1
+
+        # 4) OCR + 气泡消息提取
+        try:
+            cached_median_h = db_get_cached_median_h()
+            ocr = ocr_image(out_path)
+            conv, median_h = extract_conversation(cropped, ocr, cached_median_h=cached_median_h)
+
+            # 时间兜底：无时间的消息填入兜底时间
+            apply_time_fallback(conv["messages"], ts)
+
+            # 5) 写入 SQLite（消息级去重）
+            conv_contact, new_cnt, upgraded_cnt = db_save_messages(
+                contact=conv["contact"],
+                bubble_median_h=median_h,
+                messages=conv["messages"],
+            )
+
+            # 6) 结果
+            action = "复用缓存" if method == "profile" else "已检测并缓存"
+            log.info("完成 窗口 %d×%dpx  %s  分栏 x=%d  输入框 y=%d",
+                     lay.window.width, lay.window.height, action, lay.divider_x, lay.input_top_y)
+            dup_cnt = len(conv["messages"]) - new_cnt
+            log.info("会话「%s」　气泡消息 %d 条（新增 %d / 去重 %d / 时间升级 %d，原始文字块 %d）→ %s",
+                     conv["contact"] or "?", len(conv["messages"]),
+                     new_cnt, dup_cnt, upgraded_cnt, len(ocr.get("blocks", [])), DB_PATH)
+            for m in conv["messages"]:
+                when = m.get("datetime") or "时间未知"
+                log.info("  [%s] %s  (%s)", m.get("sender", "对方"), m["text"], when)
+        except Exception as e:
+            log.error("OCR/气泡提取失败: %s", e)
             return 1
         return 0
-
-    # 3) 裁剪
-    try:
-        img.convert("RGB").crop(lay.crop_box()).save(out_path)
-    except Exception as e:
-        log.error("裁剪保存失败: %s", e)
-        return 1
-
-    # 4) OCR
-    try:
-        ocr = ocr_image(out_path)
-        json_path = os.path.splitext(out_path)[0] + ".json"
-        with open(json_path, "w", encoding="utf-8") as f:
-            json.dump(ocr, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        log.error("OCR 失败: %s", e)
-        return 1
-
-    # 5) 结果
-    w = lay.window
-    action = "复用缓存" if method == "profile" else "已检测并缓存"
-    blocks = ocr.get("blocks", [])
-    log.info("完成 窗口 %d×%dpx  %s  分栏 x=%d  输入框 y=%d",
-             w.width, w.height, action, lay.divider_x, lay.input_top_y)
-    log.info("裁剪 → %s", out_path)
-    log.info("OCR %d 块 → %s", len(blocks), json_path)
-    if blocks:
-        preview = " ｜ ".join(b.get("text", "") for b in blocks[:6])
-        log.info("文本预览：%s", preview)
-    return 0
+    finally:
+        for p in (raw_path, out_path):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

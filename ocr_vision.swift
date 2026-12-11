@@ -4,7 +4,6 @@ import Foundation
 
 struct OCRBlock: Codable {
     let text: String
-    let confidence: Double
     let x: Int        // pixel x (top-left)
     let y: Int        // pixel y (top-left)
     let width: Int
@@ -51,7 +50,6 @@ func runOCR(imagePath: String) -> OCROutput? {
     for obs in observations {
         guard let candidate = obs.topCandidates(1).first else { continue }
         let text = candidate.string
-        let confidence = obs.confidence
         let bbox = obs.boundingBox
 
         let px = Int(bbox.origin.x * Double(imgW))
@@ -61,7 +59,6 @@ func runOCR(imagePath: String) -> OCROutput? {
 
         blocks.append(OCRBlock(
             text: text,
-            confidence: Double(confidence),
             x: px,
             y: py,
             width: pw,

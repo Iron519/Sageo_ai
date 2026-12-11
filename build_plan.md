@@ -13,6 +13,8 @@
 | Phase 1: 截图 + 裁剪 | ✅ 已完成 | `wechat_crop.py` 自动截图 + 自适应裁剪聊天面板 |
 | Phase 2: OCR | ✅ 已完成 | `ocr_vision.swift`（Swift Vision，中文精准） |
 | Phase 2.5: OCR + 裁剪集成 | ✅ 已完成 | `wechat_crop.py` 裁剪后自动 OCR，结果存 `*_chat.json` |
+| Phase 2.6: 气泡消息提取 | ✅ 已完成 | 只取气泡内文字、多行合一、残缺/语音气泡过滤（规则见下节） |
+| Phase 2.7: 会话装配 | ✅ 已完成 | 标题→联系人昵称；居中时间戳→下方消息发送时间（相对日期换算，格式 yyyy/mm/dd hh:mm:ss） |
 | Phase 3: SQLite 存储 | ⬜ 待实现 | 表结构设计 + 存储截图路径 + OCR 结果 |
 | Phase 4: 自动化流水线 | ⬜ 待实现 | 滚动 + 截图 + 裁剪 + OCR + 入库 全流程串联 |
 
@@ -22,7 +24,7 @@
 
 | 文件 | 状态 | 说明 |
 |------|------|------|
-| `wechat_crop.py` | ✅ 可用 (无参运行) | 主工具：截图 → 定位 → 裁剪 → OCR，按窗口尺寸缓存 |
+| `wechat_crop.py` | ✅ 可用 (无参运行) | 主工具：截图 → 定位 → 裁剪 → OCR → 气泡消息提取，按窗口尺寸缓存 |
 | `ocr_vision.swift` | ✅ 可用 (100行) | Swift CLI OCR 工具，输出 JSON；被 `wechat_crop.py` 自动编译调用 |
 | `log_util.py` | ✅ 可用 | 统一日志模块：各脚本 `get_logger(name)` → `logs/<name>.log`（1MB×4 轮转） |
 | `build_plan.md` | 📄 本文件 | 实施计划与进度记录 |
@@ -72,9 +74,9 @@ python wechat_crop.py            # 截图 → 定位 → 裁剪 → 缓存
 设计原则：`less is more`，不设任何命令行开关。
 
 **裁剪算法**：
-- 几何检测靠 numpy 统计（梯度能量 + 相对亮度台阶），不依赖 OCR
-- 左边界：检测侧边栏与聊天区域的分界竖线。判据 = 全高覆盖率（竖线贯穿全高）+ 相对亮度台阶（两侧均值差 / 联合噪声，浅/深色/任意配色通用）
-- 下边界：检测输入框上沿（等宽横边 + 下方空白 + 上下相对亮度台阶）
+- 几何检测靠 numpy 统计（梯度能量 + 满高覆盖率），不依赖 OCR
+- 左边界：检测侧边栏与聊天区域的分界竖线。判据 = **满高覆盖率（≥90% 的行有边，竖线贯穿全高）**，在多条满高边里取**能量最强**的一条。（不再用"左右亮度台阶"——浅色主题下侧栏与聊天区几乎同色，只剩一条细线，台阶≈0 会误杀；覆盖率+能量在浅/深色都成立）
+- 下边界：检测输入框上沿（等宽横边 + 下方空白 + 该行横向梯度显著高于背景）
 - 右边界 = 窗口右边缘，上边界 = 窗口上边缘
 - 边界坐标按窗口尺寸缓存复用（尺寸不变时硬切，尺寸变化自动重标定）
 
@@ -128,7 +130,7 @@ pyobjc 调用同一 Vision API 时中文输出乱码（英文/数字正常），
 `wechat_crop.py` 的 `main()` 流程：
 
 ```
-截图 → prepare(去阴影) → 定位(缓存/检测) → 裁剪 → OCR → 存 JSON → 写日志
+截图 → prepare(去阴影) → 定位(缓存/检测) → 裁剪 → OCR → 气泡消息提取 → 会话装配(昵称+时间) → 存 JSON → 写日志
 ```
 
 - `ensure_ocr_exe()`：把 `ocr_vision.swift` 用 `swiftc -O` 编译成 `ocr_vision` 二进制
@@ -137,52 +139,199 @@ pyobjc 调用同一 Vision API 时中文输出乱码（英文/数字正常），
 - 结果写入 `<裁剪图>.json`（含 `blockCount`、每块的 `text/confidence/x/y/width/height/百分比`）
 - 全部通过 `log_util` 记录到 `logs/wechat_crop.log`
 
-实测：合成聊天图裁剪后 OCR 正确读出「我妈：中午吃炖鱼」「好的 hello 123」，坐标与文字块一致。
+实测（真实微信窗口 2128×1484）：裁剪出 1532×1009 的聊天面板，OCR 读出 10 个文字块（如「刘子吟」「复联4看没看」「全都没看过」），坐标均为真实像素位置。
 
 ---
 
-## Phase 3: SQLite 数据存储（待实现）
+## Phase 2.6: 气泡消息提取（过滤规则 — 供审查/修改）
 
-**目标**：将截图路径 + OCR 识别文本存入 SQLite
+**目标**：从 OCR 文字块里，**只保留对话气泡内的文字**；同一气泡内无论换多少行，合并成一句；剔除标题、时间戳、群昵称、系统提示、背景引用文字、头像、语音气泡、以及被裁/被遮的残缺气泡。
 
-**表结构设计**：
+入口函数：`wechat_crop.py` 的 `extract_bubbles(img, ocr)`，结果写入 OCR JSON 的 `messages` 字段。
+
+### 处理流程
+
+1. **估背景色**：把裁剪图 RGB 量化到 8 级，取出现最多的颜色桶，用该桶真正像素的均值作背景色 `bg`（聊天背景是纯色大片）。
+2. **非背景掩码**：`max(|像素 - bg|) > BUBBLE_BG_THR(8)` 的像素判为前景；用 `cv2.connectedComponentsWithStats`（8 连通）得到连通域。
+3. **判定"气泡"连通域**（同时满足下列全部才算气泡，否则丢弃）：
+   - 宽度 ≥ `BUBBLE_MIN_W(80)`
+   - 宽 ≥ `BUBBLE_MIN_ASPECT(1.25) × 高`（气泡宽扁；头像近方形 → 排除）
+   - `BUBBLE_MIN_H(40)` ≤ 高 ≤ `BUBBLE_MAX_H_RATIO(0.5) × 图高`
+   - 填充度 `面积/(宽×高)` ≥ `BUBBLE_MIN_FILL(0.4)`（排除稀疏散点）
+   - 顶部位置 `y ≥ BUBBLE_TOP_SKIP(0.06) × 图高`（排除标题/菜单区）
+4. **残缺过滤（按页面高度）**：
+   - 计算所有气泡高度的**中位数 `med_h`**，残缺阈值 `clip_thr = min(BUBBLE_CLIP_RATIO(0.85) × med_h, BUBBLE_CLIP_MAX(70))`；
+     高度 `< clip_thr` 的气泡 → 判为被裁/被遮的残缺气泡，**丢弃**（其 OCR 文字是残缺笔画，会乱码）。
+   - **为什么要上限 `BUBBLE_CLIP_MAX`**：图片 / 链接卡片也是"宽扁高"的连通域，会把 `med_h` 抬高；若不加上限，正常文字气泡（≈74px）会被误杀。设上限后即使 `med_h=300`，阈值也被封在 70，正常气泡保得住。
+   - 贴页面上下边缘（`y ≤ BUBBLE_EDGE_MARGIN(3)` 或 `y+高 ≥ 图高-3`）的气泡 → 被滚动/输入框裁断，**丢弃**。
+5. **文字归属**：对每个 OCR 文字块，在它的 bbox 范围内统计各气泡连通域的标签出现次数，归到**覆盖最多**的那个气泡；若没有任何气泡标签覆盖 → **丢弃**（标题/时间戳/昵称/系统/背景文字都属于这种）。
+6. **合并成一句**：同一气泡内的多个文字块，按 `(y, x)` 排序后**直接拼接**（= 多行合成一句）。
+7. **语音气泡过滤**：`_is_voice(text)` —— 文本同时满足①含数字 ②含引号/秒标（`″ " ” ' ′`）③去掉数字与符号后不剩任何字母/汉字（即只剩"时长"）→ **丢弃**。例：`3″`/`6"`/`•3"`/`12'`/`1） 3"` 均丢弃；`1:1折`/`2024`/`我说"3"` 不会误伤。
+8. **方向与排序**：气泡中心 x 在右半 → `right`(我)，否则 `left`(对方)；整体按 y 从上到下排序输出。
+
+### 参数表（可在此直接调参）
+
+| 常量 | 当前值 | 含义 / 调整建议 |
+|------|-------|----------------|
+| `BUBBLE_BG_THR` | 8 | 与背景色最大通道差超过即前景。**浅色主题**收到气泡(238)仅比背景(249)暗 ~11，故须 ≤10；**深色主题**收到气泡比背景亮 ~17，8 同样成立。若漏检调小、误检调大 |
+| `BUBBLE_MIN_W` | 80 | 气泡最小宽度（像素）。排除文字笔画/图标 |
+| `BUBBLE_MIN_ASPECT` | 1.25 | 宽/高下限。排除近方形头像 |
+| `BUBBLE_MIN_H` | 40 | 气泡最小高度（像素）。排除系统条/分隔线 |
+| `BUBBLE_MAX_H_RATIO` | 0.5 | 气泡最高不超过整图一半 |
+| `BUBBLE_MIN_FILL` | 0.4 | 连通域填充度下限，排除稀疏散点 |
+| `BUBBLE_TOP_SKIP` | 0.06 | 顶部此比例内视为标题/菜单 |
+| `BUBBLE_CLIP_RATIO` | 0.85 | 高度 < 中位高×此值 = 残缺气泡（被裁/被遮）→ 丢 |
+| `BUBBLE_CLIP_MAX` | 70 | 残缺过滤阈值**上限**（像素）：防止图片/卡片抬高 `med_h` 后误杀正常气泡。正常单行气泡≈74px |
+| `BUBBLE_EDGE_MARGIN` | 3 | 贴页面上下边缘多少像素算"被裁断" |
+| `_is_voice()` | 数字+引号/秒标+无字母汉字 | 语音气泡"时长"判定（见步骤 7） |
+
+### 会被自动排除的元素（及原因）
+
+| 元素 | 排除原因 |
+|------|---------|
+| 标题栏 / 群名 | 顶部带（y < 0.06×H）或背景文字无气泡 |
+| 时间戳（昨天 16:00） | 居中、无气泡底色 |
+| 群成员昵称（岩/倔强妞崽…） | 背景文字、无气泡 |
+| 系统提示（已撤回 / 以下N条新消息） | 背景/居中、无气泡 |
+| 背景上的引用/转发正文 | 无气泡底色 |
+| 头像 | 近方形（宽 < 1.25×高） |
+| 分隔条 / 系统条 | 高 < 40 |
+| **语音气泡** | 文本 = 时长（`_is_voice` 判定） |
+| **残缺/被裁气泡** | 高度 < 0.7×中位高，或贴页面边缘 |
+
+### 输出格式（写入 `*_chat.json`）
+
+```json
+{
+  "contact": "刘子吟",
+  "messages": [
+    {"side": "left|right", "sender": "刘子吟 | 我", "text": "合并后的一句",
+     "x": 131, "y": 104, "width": 337, "height": 74, "datetime": "2026/12/09 16:00:00"}
+  ]
+}
+```
+（同文件仍保留原始 `blocks` / `blockCount` / `imageWidth` / `imageHeight`）
+
+> `sender`：我方 = `我`；对方 = **标题昵称**（`contact`，无标题时退回 `对方`）。即用标题昵称替换“对方”。
+
+### 会话装配：昵称 + 发送时间（`extract_conversation()`）
+
+在气泡消息基础上补两项：
+
+- **联系人昵称 `contact`**：取标题栏最上方文字块（裁剪图左上，`y < 0.07×H 且 x < 0.45×W` 中 y 最小者）。群聊即群名（如 `奶茶3（186）`）。
+- **每条消息的发送时间 `datetime`**：微信的时间戳是**居中的一行**，作用于**它下方的消息**。做法：找出居中（`|中点−图宽/2| < 0.12×W`）且能解析为时间的文字块作为时间戳；每条消息取「**其上方最近的一个时间戳**」。
+- 若某条消息上方没有任何可见时间戳（如刚滚动出来、顶部无时间行）→ `datetime` 为 `null`（显示“时间未知”）。
+
+**时间解析规则**（`parse_wechat_time()`，格式统一输出 `yyyy/mm/dd hh:mm:ss`，以当天为准）：
+
+| 文字形态 | 换算 |
+|---------|------|
+| `今天 HH:MM` / 纯 `HH:MM` | 今天 |
+| `昨天 HH:MM` | 今天 −1 天 |
+| `前天 HH:MM` | 今天 −2 天 |
+| `星期X` / `周X HH:MM` | **今天之前最近的该星期**（同星期则算上周，即 −7） |
+| `YYYY年M月D日 HH:MM` | 该日期 |
+| `M月D日 HH:MM` / `M-D HH:MM` | 该日期（无年份；若晚于今天则算去年） |
+| `YYYY/M/D HH:MM` | 该日期 |
+
+示例（今天 = 2026/12/10 星期四）：
+- `星期三` → 2026/12/09（最近的周三，即昨天）
+- `星期一` → 2026/12/07（本周一）
+- `星期四` → 2026/12/03（上周四，同星期→−7）
+
+### 真实数据验证
+
+| 截图 | 原始文字块 | 气泡消息 | 说明 |
+|------|-----------|---------|------|
+| 090337 单聊 | 11 | 6 | 残缺气泡 `已亅寺孙凹术…`(h=40) 被丢；语音 `•3"` 被丢 |
+| 085005 单聊 | 10 | 6 | 联系人 `刘子吟`；`昨天 16:00 / 16:07` → 下方消息时间正确 |
+| 170638 群聊 | 16 | 5 | 群昵称/系统/背景引用全部排除 |
+
+### 已知局限
+
+- **OCR 本身会错**：表情、贴纸、特殊字体、极短消息可能识别不准；可用每块的 `confidence` 再做低置信度过滤（当前未启用，阈值可加）。
+- **纯图形气泡**（图片/表情包/表情）无文字 → 不产生消息（属预期）。
+- 依赖 `opencv-python`（cv2）；缺失时 `messages` 为空但不报错。
+- 深/浅主题通用，但极低对比度的气泡可能漏检，可调 `BUBBLE_BG_THR`。
+
+---
+
+## Phase 3: SQLite 数据存储 + 去重（实现中）
+
+### 数据库
+
+- 路径：`data/wechat.db`
+- `.layout_cache.json` 保留，仅用于定位缓存（`divider_ratio`, `input_ratio`），不再存 `bubble_median_h`
+- `bubble_median_h` 改从 SQLite 跨所有 conversations 取众数（出现 ≥2 次才采信）
+
+### 表结构
 
 ```sql
--- 截图记录
-CREATE TABLE screenshots (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    file_path TEXT NOT NULL,
-    captured_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    window_title TEXT,          -- 联系人名/群名（从 OCR 顶部提取）
-    window_width INTEGER,
-    window_height INTEGER
+CREATE TABLE conversations (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    contact       TEXT,
+    captured_at   TEXT,           -- 截图时间戳 yyyyMMdd_HHmmSS
+    window_size   TEXT,           -- "2490x1484"
+    divider_ratio REAL,
+    input_ratio   REAL,
+    bubble_median_h INTEGER
 );
 
--- OCR 识别结果（每行一个文字块）
-CREATE TABLE ocr_blocks (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    screenshot_id INTEGER NOT NULL REFERENCES screenshots(id),
-    text TEXT NOT NULL,
-    confidence REAL,
-    x INTEGER, y INTEGER,
-    width INTEGER, height INTEGER,
-    y_percent REAL, x_percent REAL,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
--- 去重后的消息记录（可选，后期优化）
 CREATE TABLE messages (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    screenshot_id INTEGER REFERENCES screenshots(id),
-    sender TEXT,           -- 发送方（左/右气泡推断）
-    content TEXT,          -- 消息文本
-    captured_at TIMESTAMP,
-    UNIQUE(screenshot_id, content)  -- 同一截图内去重
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id INTEGER REFERENCES conversations(id) ON DELETE CASCADE,
+    seq             INTEGER,      -- 消息序号（按 y 排序）
+    sender          TEXT,         -- "我" / 联系人名
+    text            TEXT,
+    datetime        TEXT          -- 见下方时间格式约定
 );
+```
 
-CREATE INDEX idx_ocr_text ON ocr_blocks(text);
-CREATE INDEX idx_messages_content ON messages(content);
-CREATE INDEX idx_screenshots_time ON screenshots(captured_at);
+### 时间格式约定
+
+| 类型 | 格式 | 示例 | 说明 |
+|------|------|------|------|
+| 精确时间 | `yyyy/mm/dd hh:mm` | `2026/12/11 08:27` | 从截图时间戳解析得到 |
+| 兜底时间 | `yyyy/mm/dd hh` | `2026/12/11 08` | 无冒号，精确到小时 |
+| 无时间 | 不存在 | — | 所有消息都会有兜底时间，不存在 NULL |
+
+### 时间兜底规则
+
+1. **截图中有时间戳**：取该时间戳的 `yyyy/mm/dd hh` 作为本批所有无时间消息的兜底 datetime
+2. **截图中无任何时间戳**：取截图执行时间的 `yyyy/mm/dd hh` 作为兜底
+3. **精确 vs 兜底的区分**：通过 datetime 中是否包含 `:` 判断
+
+### 同 conversation 联动更新
+
+当某 conversation 中任一消息被更新了时间（兜底 → 精确），同 `conversation_id` 下所有**非白名单**的兜底格式消息，都按该时间的小时信息更新为精确时间。
+
+### 去重逻辑（消息级别，幂等）
+
+写入前，查该 `contact` 下所有已有消息的 `(sender, text, datetime)`：
+
+1. `(sender, text, datetime)` **完全匹配** → 跳过，不写入
+2. `(sender, text)` 匹配，但 datetime 不同：
+   - 旧的是兜底格式（无 `:`），新的是精确格式（有 `:`），且 `yyyy/mm/dd hh` 一致 → **UPDATE** 旧记录 datetime 为精确值
+   - `yyyy/mm/dd hh` 不一致 → 作为新消息插入
+3. 无匹配 → 作为新消息插入
+4. 有新消息才创建 conversation；所有消息都已存在则不创建
+
+### 高频内容白名单
+
+- 常量名：`MSG_HIGH_FREQ_WHITELIST`，位于 `wechat_crop.py` 顶部
+- **不参与时间兜底更新**：白名单消息的 datetime 保持兜底值，不会因同 conversation 出现带时间消息而被更新
+- **去重逻辑与其他消息一致**：正常按 `(sender, text, datetime)` 去重
+
+初始白名单：
+```python
+MSG_HIGH_FREQ_WHITELIST = {
+    "好", "好的", "好哒", "好的呀", "好嘞", "行", "行吧", "可以",
+    "嗯", "嗯嗯", "恩", "恩恩", "对", "对的", "是的", "收到",
+    "明白", "了解", "没问题", "OK", "ok", "Ok",
+    "哈哈", "哈哈哈", "哈哈哈哈", "呵呵", "嘿", "嘿嘿",
+    "额", "呃", "晚安", "早", "早安", "666",
+    "。", "..", "？", "！", "嗯好", "嗯行"
+}
 ```
 
 ---
@@ -235,14 +384,15 @@ CREATE INDEX idx_screenshots_time ON screenshots(captured_at);
 | 组件 | 方案 | 状态 |
 |------|------|------|
 | 窗口截图 | `screencapture -l` + pyobjc CG | ✅ 可用 |
-| 聊天面板裁剪 | numpy 梯度能量 + 相对亮度台阶（尺度无关） | ✅ 可用 |
+| 聊天面板裁剪 | numpy 梯度能量 + 满高覆盖率（分栏）/ 边缘能量（输入框），浅深通用 | ✅ 可用 |
 | OCR | Vision framework via Swift CLI | ✅ 可用 |
 | OCR + 裁剪集成 | swiftc 编译缓存 + subprocess 调用 | ✅ 可用 |
+| 气泡消息提取 | OpenCV 连通域 + 相对高度/语音过滤 | ✅ 可用 |
 | 数据库 | SQLite (Python 内置) | ⬜ 待实现 |
 | 自动滚动 | AppleScript + CGEvent 键盘模拟 | ⬜ 待实现 |
 | 流水线编排 | Python 主脚本 | ⬜ 待实现 |
 
-**Python 依赖**：`numpy`, `Pillow`, `pyobjc-core`, `pyobjc-framework-Quartz`, `pyobjc-framework-ApplicationServices`, `pyobjc-framework-Cocoa`
+**Python 依赖**：`numpy`, `Pillow`, `opencv-python`（气泡检测）, `pyobjc-core`, `pyobjc-framework-Quartz`, `pyobjc-framework-ApplicationServices`, `pyobjc-framework-Cocoa`
 
 **系统权限**：屏幕录制（截图）、辅助功能（键盘模拟）
 
@@ -257,15 +407,18 @@ CREATE INDEX idx_screenshots_time ON screenshots(captured_at);
 | 1 | 红绿灯锚点写死 @DPR2 像素偏移、换分辨率即失效 | 删除红绿灯检测（`screencapture -l` 本身就是窗口图，用不到锚点） |
 | 2 | 截图失败无重试 | `screencapture` 失败重试（`SHOT_RETRIES=3`）+ 文件大小校验 |
 | 3 | 分栏检测假设左栏一定存在，折叠侧栏会失败 | 无分栏时假设聊天区占满全宽，仍可正常裁剪 |
-| 4 | 亮度台阶用绝对差（5/2.5），换配色/深色主题即失效 | 改为相对量 `_step_z`（均值差 / 联合噪声），浅/深色/任意配色通吃，删除 `_adaptive_params` 与深色分支 |
+| 4 | 分栏用"亮度台阶"判据，**浅色下失效**（侧栏与聊天区几乎同色，只剩一条细线，左右均值差≈0 → 真实分栏被误杀，报"定位失败/未找到输入框"） | 分栏改为「**满高覆盖率 + 该列能量最强**」；删除 `_step_z` 与 `DIV_MIN_STEP_Z`；浅/深色都成立 |
 | 5 | `dx`/`dy` 梯度矩阵被重复计算 | `_diffs()` 一次性算好并复用 |
-| 6 | 台阶测量被输入框/气泡污染 | 台阶只在"输入框以上的纯背景行"上量 |
+| 6 | 台阶测量曾被输入框/气泡污染 | 台阶判据已整体移除，改用覆盖率/边缘能量，问题消除 |
 | 7 | 多窗口不做验证，取到不确定窗口 | `get_wechat_window_id()` 收集全部候选，按面积选主窗口 |
 | 8 | 死代码：`DIV_MIN_ENERGY_RATIO` 定义但未使用 | 删除 |
 | 9 | 异常无清晰报错 | `main()` 统一捕获，打印中文原因并返回非零码 |
 | — | 缓存对"同尺寸但不同类会话"误命中 | 缓存命中时校验"输入框仍存在"，公众号/服务号不会被误当成聊天 |
+| — | 图片/链接卡片多时，气泡高度中位数被抬高，正常文字气泡(≈74px)被残缺过滤误杀 | 残缺阈值加上限 `min(med_h×0.85, 70)`，中位数再高也不误杀；实测 med=300 时正常 74px 仍保留、残缺 40px 仍丢弃 |
+| — | **浅色模式**对方白色气泡漏检（填充 238 vs 背景 249，仅差 11 < 阈值 12）→ 只抓到自己的绿色气泡 | `BUBBLE_BG_THR` 12→**8**；实测浅色恢复左3/右3，深色不变 |
+| — | 语音气泡 `1） 3"` 漏过（旧正则太严） | 改用 `_is_voice()`：数字+引号/秒标+无字母汉字即判语音；`1:1折`/`2024` 不误伤 |
 
-**验证**：合成图测试覆盖——正常聊天（检出分栏 x=300）、侧栏折叠、公众号（broadcast，且同尺寸不被缓存误判）、深色主题、**极低对比度（仅 2 级灰度差）**；缓存管线"首次检测→同尺寸复用→换尺寸重检测→换回旧尺寸复用"全部通过（8/8）。
+**验证**：真实微信窗口跑通全链路——截图（2128×1484）→ 去阴影 → 定位（分栏 x=595 / 输入框 y=1010）→ 裁剪（1532×1009）→ OCR（10 块真实文字，坐标正确）；缓存命中（复用 2128×1484 比例）。
 
 ---
 
