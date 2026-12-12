@@ -1,0 +1,23 @@
+[project]
+name = "sageo-ai"
+version = "0.1.0"
+description = "Sageo（智友）— 基于 macOS 的微信 AI 助手：自动捕获聊天消息，提供回复建议"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "numpy>=1.24",
+    "Pillow>=10.0",
+    "opencv-python>=4.8",
+    "pyobjc-core>=10.0",
+    "pyobjc-framework-Quartz>=10.0",
+    "pyobjc-framework-ApplicationServices>=10.0",
+    "pyobjc-framework-Cocoa>=10.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "ruff>=0.4",
+]
+
+[tool.uv]
+package = false

@@ -7,3 +7,7 @@ screenshots/*.png
 screenshots/*.json
 screenshots/.layout_cache.json
 ocr_vision
+data/
+
+# uv / venv
+.venv/

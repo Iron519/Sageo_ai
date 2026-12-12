@@ -89,7 +89,6 @@ BUBBLE_MIN_ASPECT = 1.25  # 连通域的宽/高（气泡是宽扁的），排除
 BUBBLE_MIN_H_RATIO = 0.02 # 连通域的最小高度需占聊天区高度2%（排除系统提示条、分隔线）
 BUBBLE_MAX_H_RATIO = 0.75  # 连通域最高不超过聊天区的75%（排除图片），但可能会误筛小作文
 BUBBLE_MIN_FILL = 0.4     # 连通域的最低填充度：非背景像素/连通域像素总数（气泡与其中的文字会被计为同一个连通域，但文字可能与背景颜色相近，导致计为背景像素，所以取值没有特别激进）
-BUBBLE_CLIP_RATIO = 0.85  # 以页面内所有连通域的高度中位数为准，如果该连通域 <= 中位数×此值，则视为被裁/被遮的残缺气泡，丢弃
 
 # 高频内容白名单：这些简短日常口语不参与时间兜底更新（datetime 保持兜底值，不会被同 conversation 的带时间消息更新）
 # 去重逻辑与其他消息一致，仍按 (sender, text, datetime) 正常去重
@@ -408,6 +407,66 @@ def normalize_contact(s: Optional[str]) -> Optional[str]:
     return unicodedata.normalize("NFKC", s).replace(" ", "").replace("\u3000", "")
 
 
+def _normalize_for_compare(s: Optional[str]) -> str:
+    """用于文本比对的归一化：NFKC + 去除所有空格（含全角空格）。
+    OCR 常导致空格差异，比对时去除空格可消除这类噪声。"""
+    if s is None:
+        return ""
+    return unicodedata.normalize("NFKC", s).replace(" ", "").replace("\u3000", "")
+
+
+def _edit_distance(s1: str, s2: str) -> int:
+    """Levenshtein 编辑距离（O(n×m) 动态规划）。"""
+    if len(s1) < len(s2):
+        s1, s2 = s2, s1
+    if not s2:
+        return len(s1)
+    prev = list(range(len(s2) + 1))
+    for i, c1 in enumerate(s1):
+        cur = [i + 1]
+        for j, c2 in enumerate(s2):
+            cur.append(min(prev[j + 1] + 1, cur[j] + 1, prev[j] + (c1 != c2)))
+        prev = cur
+    return prev[-1]
+
+
+def _text_match(t1: Optional[str], t2: Optional[str]) -> bool:
+    """文本匹配：归一化后完全一致，或编辑距离 / max(len) < 0.1。
+
+    差异占比 < 10% 即视为同一句话（OCR 微小误差）。
+    短消息自然不受影响："好"(1字) vs "好的"(2字) 差异 50% >> 10%。
+    """
+    n1 = _normalize_for_compare(t1)
+    n2 = _normalize_for_compare(t2)
+    if n1 == n2:
+        return True
+    max_len = max(len(n1), len(n2))
+    if max_len == 0:
+        return True
+    return _edit_distance(n1, n2) / max_len < 0.1
+
+
+def _parse_dt(s: Optional[str]) -> Optional[datetime]:
+    """解析 datetime 字符串为 datetime 对象。
+    支持精确格式 "yyyy/mm/dd hh:mm" 和兜底格式 "yyyy/mm/dd hh"。
+    """
+    if not s:
+        return None
+    for fmt in ("%Y/%m/%d %H:%M", "%Y/%m/%d %H"):
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _within_2h(dt1: datetime, dt2: datetime) -> bool:
+    """两个时间差值 ≤ 2 小时（7200 秒）。
+    解决跨小时、跨天问题：消息 14:59 与截图兜底 15 只差 1 分钟。
+    """
+    return abs((dt1 - dt2).total_seconds()) <= 7200
+
+
 def db_connect() -> sqlite3.Connection:
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
@@ -416,84 +475,96 @@ def db_connect() -> sqlite3.Connection:
     return conn
 
 
-def db_get_cached_median_h() -> Optional[int]:
-    """从 meta 表读取上次检测的 bubble_median_h。"""
-    conn = db_connect()
-    row = conn.execute("SELECT value FROM meta WHERE key = 'bubble_median_h'").fetchone()
-    conn.close()
-    return int(row[0]) if row else None
-
-
-def db_save_messages(contact: Optional[str], bubble_median_h: Optional[int],
+def db_save_messages(contact: Optional[str],
                      messages: list):
     """消息级去重写入。返回 (contact, new_count, upgraded_count)。
 
     去重规则：
-    1. (sender, text, datetime) 完全匹配 → 跳过
-    2. (sender, text) 匹配，旧为兜底时间（无":"），新为精确时间（有":"），
-       且 yyyy/mm/dd hh 一致 → UPDATE 旧记录为精确时间
-    3. 其余情况 → 作为新消息插入，seq = 该 contact 当前最大 seq + 1
+    1. 文本匹配（归一化后完全一致，或编辑距离/max(len) < 0.1）+ datetime 完全一致 → 跳过
+    2. 文本匹配 + 两个都是精确时间(都有":") + 差值 ≤ 2h → 跳过
+    3. 文本匹配 + 旧=兜底(无":")、新=精确(有":") + 差值 ≤ 2h → UPDATE 旧记录为精确时间
+    4. 文本匹配 + 旧=精确(有":")、新=兜底(无":") + 差值 ≤ 2h → 跳过新记录
+    5. 文本匹配 + 两个都是兜底 + 差值 ≤ 2h → 跳过
+    6. 其余情况 → 作为新消息插入，seq = 该 contact 当前最大 seq + 1
 
     同 contact 联动更新：某条消息被升级为精确时间后，同 contact 下
-    所有非白名单的兜底消息（相同 yyyy/mm/dd hh）也更新为该精确时间。
+    所有非白名单的兜底消息（与精确时间差值 ≤ 2h）也更新为该精确时间。
     """
     conn = db_connect()
     contact = normalize_contact(contact)
 
-    # 持久化 bubble_median_h
-    if bubble_median_h is not None:
-        conn.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES ('bubble_median_h', ?)",
-            (str(bubble_median_h),)
-        )
-
-    # 加载该 contact 已有消息，建立 (sender, text) -> [(id, datetime)] 索引
+    # 加载该 contact 已有消息，建立 sender -> [(id, text, datetime)] 索引
+    # 不再用 (sender, text) 精确键，改为按 sender 分组后逐条文本匹配
     existing = {}
     if contact:
         for mid, sender, text, dt in conn.execute(
             "SELECT id, sender, text, datetime FROM messages WHERE contact = ?",
             (contact,)
         ):
-            key = (normalize_text(sender), normalize_text(text))
-            existing.setdefault(key, []).append((mid, dt))
+            ns = normalize_text(sender)
+            existing.setdefault(ns, []).append((mid, text, dt))
 
     new_messages = []
     updated_records = []  # (id, new_datetime)
 
     for m in messages:
-        key = (normalize_text(m.get("sender")), normalize_text(m.get("text")))
-        dt = m.get("datetime")
+        ns = normalize_text(m.get("sender"))
+        mt = m.get("text")
+        mdt = m.get("datetime")
+        matched = False
 
-        if key in existing:
-            matched = False
-            for eid, edt in existing[key]:
-                if edt == dt:
-                    matched = True           # 完全匹配 → 跳过
-                    break
-                if edt and dt and ":" not in edt and ":" in dt and edt[:10] == dt[:10]:
-                    updated_records.append((eid, dt))  # 时间升级（同日兜底→精确）
+        if ns in existing:
+            for eid, etext, edt in existing[ns]:
+                if not _text_match(mt, etext):
+                    continue
+
+                # datetime 完全一致 → 跳过
+                if edt == mdt:
                     matched = True
                     break
-            if not matched:
-                new_messages.append(m)
-        else:
+
+                # 解析时间，用 ±2h 窗口判断
+                old_dt = _parse_dt(edt)
+                new_dt = _parse_dt(mdt)
+
+                if old_dt is None or new_dt is None:
+                    matched = True  # 有一方无法解析，保守跳过
+                    break
+
+                if not _within_2h(old_dt, new_dt):
+                    continue  # 差值 > 2h，视为不同消息，继续找
+
+                old_precise = ":" in (edt or "")
+                new_precise = ":" in (mdt or "")
+
+                if new_precise and not old_precise:
+                    # 旧=兜底、新=精确 → 升级旧记录
+                    updated_records.append((eid, mdt))
+                # 其余情况（都是精确/旧精确新兜底/都是兜底）→ 跳过
+                matched = True
+                break
+
+        if not matched:
             new_messages.append(m)
 
     # 时间升级
     for eid, new_dt in updated_records:
         conn.execute("UPDATE messages SET datetime = ? WHERE id = ?", (new_dt, eid))
 
-    # 联动更新：同 contact 下同日的兜底消息也升级为精确时间
+    # 联动更新：同 contact 下与升级时间差值 ≤ 2h 的兜底消息也升级
     if updated_records and contact:
-        day_prefix = updated_records[0][1][:10]
-        for mid, mtext, mdt in conn.execute(
-            "SELECT id, text, datetime FROM messages WHERE contact = ?", (contact,)
-        ):
-            if mtext in MSG_HIGH_FREQ_WHITELIST:
-                continue
-            if mdt and ":" not in mdt and mdt[:10] == day_prefix:
-                conn.execute("UPDATE messages SET datetime = ? WHERE id = ?",
-                             (updated_records[0][1], mid))
+        upgrade_dt = _parse_dt(updated_records[0][1])
+        if upgrade_dt:
+            for mid, mtext, mdt in conn.execute(
+                "SELECT id, text, datetime FROM messages WHERE contact = ?", (contact,)
+            ):
+                if mtext in MSG_HIGH_FREQ_WHITELIST:
+                    continue
+                if mdt and ":" not in mdt:
+                    msg_dt = _parse_dt(mdt)
+                    if msg_dt and _within_2h(msg_dt, upgrade_dt):
+                        conn.execute("UPDATE messages SET datetime = ? WHERE id = ?",
+                                     (updated_records[0][1], mid))
 
     # 插入新消息：seq 接续该 contact 当前最大值
     if new_messages and contact:
@@ -643,18 +714,21 @@ def find_title_bottom(img) -> int:
     return int(H * 0.07)
 
 
-def extract_bubbles(img, ocr: dict, cached_median_h: Optional[int] = None) -> Tuple[list, Optional[int], int]:
+def extract_bubbles(img, ocr: dict) -> Tuple[list, int]:
     """只提取"对话气泡内"的文字，同一气泡内无论几行都合并成一句。
 
     做法：从像素里按"与背景色的差异"分割出气泡连通域（宽扁矩形），
     再把每个 OCR 文字块归到它所在的气泡里；落在背景上的文字（标题、
     时间戳、群昵称、系统提示、引用卡片）没有气泡连通域 → 自动排除。
 
-    返回 (messages, median_h, title_y)。messages 按 y 排序；median_h 供缓存复用；title_y 为标题栏底部 y 坐标。
+    残缺气泡过滤：被页面上下边缘（标题栏下沿、输入框上沿）切断的气泡，
+    其顶边或底边紧贴边缘 → 直接丢弃。无需跨截图累积中位高度。
+
+    返回 (messages, title_y)。messages 按 y 排序；title_y 为标题栏底部 y 坐标。
     """
     if cv2 is None or not ocr.get("blocks"):
         _, (iw, ih) = load_gray(img)
-        return [], cached_median_h, int(ih * 0.07)
+        return [], int(ih * 0.07)
     a = np.asarray(img.convert("RGB")).astype(np.int16)
     H, W = a.shape[:2]
 
@@ -671,6 +745,7 @@ def extract_bubbles(img, ocr: dict, cached_median_h: Optional[int] = None) -> Tu
     min_w = int(W * BUBBLE_MIN_W_RATIO)
     min_h = int(H * BUBBLE_MIN_H_RATIO)
     title_y = find_title_bottom(img)
+    edge_clipped = 0
     bubbles = {}
     for i in range(1, n):
         x, y, w, h, area = stats[i]
@@ -678,8 +753,13 @@ def extract_bubbles(img, ocr: dict, cached_median_h: Optional[int] = None) -> Tu
         if w < BUBBLE_MIN_ASPECT * h:                 continue   # 排除近方形头像
         if h < min_h or h > BUBBLE_MAX_H_RATIO * H: continue
         if area < BUBBLE_MIN_FILL * w * h:            continue   # 排除稀疏散点
-        if y < title_y:                               continue   # 顶部标题栏区域
+        if y - title_y <= 5 or y + h >= H - 1:         # 紧贴上下边缘 → 被切断
+            edge_clipped += 1
+            continue
         bubbles[i] = (int(x), int(y), int(w), int(h))
+
+    if edge_clipped:
+        log.warning("消息贴近边缘，可能不完整，未加统计。共 %d 条。", edge_clipped)
 
     # 把每个文字块归到覆盖它最多的气泡
     groups = {}
@@ -696,27 +776,8 @@ def extract_bubbles(img, ocr: dict, cached_median_h: Optional[int] = None) -> Tu
         lid = max(cand, key=lambda t: t[1])[0]
         groups.setdefault(lid, []).append((b["y"], b["x"], b["text"]))
 
-    # 排除没有文字块的连通域（图片/卡片/语音等非文字气泡），不参与中位数计算
+    # 排除没有文字块的连通域（图片/卡片/语音等非文字气泡）
     bubbles = {i: b for i, b in bubbles.items() if i in groups}
-
-    # 残缺过滤：用缓存的中位高度（稳定值）判断残缺气泡
-    if bubbles:
-        if cached_median_h:
-            med_h = float(cached_median_h)
-        else:
-            all_h = [h for _, _, _, h in bubbles.values()]
-            med_h_all = float(np.median(all_h))
-            normal_h = [h for h in all_h if h <= med_h_all * 1.5]
-            med_h = float(np.median(normal_h)) if normal_h else med_h_all
-        clip_thr = BUBBLE_CLIP_RATIO * med_h
-        for i, (x, y, w, h) in list(bubbles.items()):
-            if h < clip_thr:                                        # 偏矮 → 残缺气泡
-                del bubbles[i]
-
-    # 缓存中位高度供下次使用
-    median_h = None
-    if bubbles:
-        median_h = int(np.median([h for _, _, _, h in bubbles.values()]))
 
     msgs = []
     for lid, (x, y, w, h) in bubbles.items():
@@ -730,7 +791,7 @@ def extract_bubbles(img, ocr: dict, cached_median_h: Optional[int] = None) -> Tu
         msgs.append({"side": side, "text": text,
                      "x": x, "y": y, "width": w, "height": h})
     msgs.sort(key=lambda m: m["y"])
-    return msgs, median_h, title_y
+    return msgs, title_y
 
 
 # ============================================================
@@ -813,7 +874,7 @@ def find_title(ocr: dict, W: int, H: int, title_y: int = 0) -> Optional[str]:
     return cands[0]["text"].strip()
 
 
-def extract_conversation(img, ocr: dict, today=None, cached_median_h: Optional[int] = None) -> Tuple[dict, Optional[int]]:
+def extract_conversation(img, ocr: dict, today=None) -> Tuple[dict]:
     """在气泡消息基础上，补上：联系人(标题) 与 每条消息的发送时间。
 
     时间取"该消息上方最近的一个居中时间戳"（微信里时间戳在其下方消息之前）。
@@ -824,7 +885,7 @@ def extract_conversation(img, ocr: dict, today=None, cached_median_h: Optional[i
     W = ocr.get("imageWidth") or img.size[0]
     H = ocr.get("imageHeight") or img.size[1]
 
-    messages, median_h, title_y = extract_bubbles(img, ocr, cached_median_h=cached_median_h)
+    messages, title_y = extract_bubbles(img, ocr)
     contact = find_title(ocr, W, H, title_y=title_y)
 
     center = W / 2
@@ -849,7 +910,7 @@ def extract_conversation(img, ocr: dict, today=None, cached_median_h: Optional[i
         # 发送方：我 = "我"；对方 = 标题昵称（无标题则退回“对方”）
         m["sender"] = "我" if m["side"] == "right" else (contact or "对方")
 
-    return {"contact": contact, "messages": messages}, median_h
+    return {"contact": contact, "messages": messages}
 
 
 def apply_time_fallback(messages: list, screenshot_ts: str) -> None:
@@ -928,9 +989,8 @@ def main() -> int:
 
         # 4) OCR + 气泡消息提取
         try:
-            cached_median_h = db_get_cached_median_h()
             ocr = ocr_image(out_path)
-            conv, median_h = extract_conversation(cropped, ocr, cached_median_h=cached_median_h)
+            conv = extract_conversation(cropped, ocr)
 
             # 时间兜底：无时间的消息填入兜底时间
             apply_time_fallback(conv["messages"], ts)
@@ -938,7 +998,6 @@ def main() -> int:
             # 5) 写入 SQLite（消息级去重）
             conv_contact, new_cnt, upgraded_cnt = db_save_messages(
                 contact=conv["contact"],
-                bubble_median_h=median_h,
                 messages=conv["messages"],
             )
 
