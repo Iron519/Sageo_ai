@@ -448,16 +448,30 @@ def _text_match(t1: Optional[str], t2: Optional[str]) -> bool:
 
 def _parse_dt(s: Optional[str]) -> Optional[datetime]:
     """解析 datetime 字符串为 datetime 对象。
-    支持精确格式 "yyyy/mm/dd hh:mm" 和兜底格式 "yyyy/mm/dd hh"。
+    支持精确格式 "yyyy/mm/dd hh:mm"、同页兜底 "yyyy/mm/dd hh"、截图兜底 "yyyy/mm/dd hh~"。
     """
     if not s:
         return None
+    s = s.rstrip("~")
     for fmt in ("%Y/%m/%d %H:%M", "%Y/%m/%d %H"):
         try:
             return datetime.strptime(s, fmt)
         except ValueError:
             continue
     return None
+
+
+def _time_priority(s: Optional[str]) -> int:
+    """时间优先级：精确(3) > 同页兜底(2) > 截图兜底(1) > 无(0)。
+    精确含 ":"，截图兜底末尾有 "~"，同页兜底无 ":" 无 "~"。
+    """
+    if not s:
+        return 0
+    if ":" in s:
+        return 3
+    if s.endswith("~"):
+        return 1
+    return 2
 
 
 def _within_2h(dt1: datetime, dt2: datetime) -> bool:
@@ -479,16 +493,21 @@ def db_save_messages(contact: Optional[str],
                      messages: list):
     """消息级去重写入。返回 (contact, new_count, upgraded_count)。
 
-    去重规则：
-    1. 文本匹配（归一化后完全一致，或编辑距离/max(len) < 0.1）+ datetime 完全一致 → 跳过
-    2. 文本匹配 + 两个都是精确时间(都有":") + 差值 ≤ 2h → 跳过
-    3. 文本匹配 + 旧=兜底(无":")、新=精确(有":") + 差值 ≤ 2h → UPDATE 旧记录为精确时间
-    4. 文本匹配 + 旧=精确(有":")、新=兜底(无":") + 差值 ≤ 2h → 跳过新记录
-    5. 文本匹配 + 两个都是兜底 + 差值 ≤ 2h → 跳过
-    6. 其余情况 → 作为新消息插入，seq = 该 contact 当前最大 seq + 1
+    时间优先级：精确(3) > 同页兜底(2) > 截图兜底(1)。
+    格式判别：含 ":" = 精确，末尾 "~" = 截图兜底，其余 = 同页兜底。
 
-    同 contact 联动更新：某条消息被升级为精确时间后，同 contact 下
-    所有非白名单的兜底消息（与精确时间差值 ≤ 2h）也更新为该精确时间。
+    去重规则：
+    1. 文本匹配（归一化后完全一致，或改字比例 < 0.1）+ datetime 完全一致 → 跳过
+    2. 文本匹配 + 差值 ≤ 2h：
+       - 新优先级 > 旧优先级 → 升级旧记录为新时间
+       - 新优先级 ≤ 旧优先级 → 跳过（保留旧的高优先级时间）
+    3. 文本匹配 + 差值 > 2h → 作为新消息插入
+    4. 文本不匹配 → 作为新消息插入
+
+    新消息的 seq = 该 contact 当前最大 seq + 1（按插入顺序递增）。
+
+    同 contact 联动更新：某条消息被升级后，同 contact 下所有非白名单的
+    低优先级消息（与升级时间差值 ≤ 2h）也一并升级。
     """
     conn = db_connect()
     contact = normalize_contact(contact)
@@ -534,13 +553,9 @@ def db_save_messages(contact: Optional[str],
                 if not _within_2h(old_dt, new_dt):
                     continue  # 差值 > 2h，视为不同消息，继续找
 
-                old_precise = ":" in (edt or "")
-                new_precise = ":" in (mdt or "")
-
-                if new_precise and not old_precise:
-                    # 旧=兜底、新=精确 → 升级旧记录
+                # 按优先级单向升级：新 > 旧 → 升级；否则跳过
+                if _time_priority(mdt) > _time_priority(edt):
                     updated_records.append((eid, mdt))
-                # 其余情况（都是精确/旧精确新兜底/都是兜底）→ 跳过
                 matched = True
                 break
 
@@ -551,16 +566,17 @@ def db_save_messages(contact: Optional[str],
     for eid, new_dt in updated_records:
         conn.execute("UPDATE messages SET datetime = ? WHERE id = ?", (new_dt, eid))
 
-    # 联动更新：同 contact 下与升级时间差值 ≤ 2h 的兜底消息也升级
+    # 联动更新：同 contact 下与升级时间差值 ≤ 2h 的低优先级消息也升级
     if updated_records and contact:
         upgrade_dt = _parse_dt(updated_records[0][1])
+        upgrade_pri = _time_priority(updated_records[0][1])
         if upgrade_dt:
             for mid, mtext, mdt in conn.execute(
                 "SELECT id, text, datetime FROM messages WHERE contact = ?", (contact,)
             ):
                 if mtext in MSG_HIGH_FREQ_WHITELIST:
                     continue
-                if mdt and ":" not in mdt:
+                if mdt and _time_priority(mdt) < upgrade_pri:
                     msg_dt = _parse_dt(mdt)
                     if msg_dt and _within_2h(msg_dt, upgrade_dt):
                         conn.execute("UPDATE messages SET datetime = ? WHERE id = ?",
@@ -919,9 +935,12 @@ def apply_time_fallback(messages: list, screenshot_ts: str) -> None:
     规则：
     1. 如果消息已有精确时间（datetime 含 ":"），保持不变
     2. 如果消息 datetime 为 None：
-       - 截图中有任意消息带精确时间 → 取其 "yyyy/mm/dd hh" 作为兜底
-       - 截图中无任何精确时间 → 用截图时间 screenshot_ts 的 "yyyy/mm/dd hh" 作为兜底
-    3. 兜底时间格式为 "yyyy/mm/dd hh"（无冒号），区别于精确时间 "yyyy/mm/dd hh:mm"
+       - 截图中有任意消息带精确时间 → 取其 "yyyy/mm/dd hh" 作为同页兜底
+       - 截图中无任何精确时间 → 用截图时间 screenshot_ts 的 "yyyy/mm/dd hh~" 作为截图兜底
+    3. 时间格式区分：
+       - 精确时间 "yyyy/mm/dd hh:mm"（含 :）
+       - 同页兜底 "yyyy/mm/dd hh"（无 : 无 ~）
+       - 截图兜底 "yyyy/mm/dd hh~"（末尾 ~）
     4. 白名单消息同样填入兜底时间（去重需要），但不参与后续联动更新
     """
     # 找到第一个有精确时间的消息，提取 yyyy/mm/dd hh
@@ -932,11 +951,11 @@ def apply_time_fallback(messages: list, screenshot_ts: str) -> None:
             fallback_prefix = dt[:13]  # "yyyy/mm/dd hh"
             break
 
-    # 截图中无任何精确时间 → 用截图时间兜底
+    # 截图中无任何精确时间 → 用截图时间兜底（加 ~ 标记）
     if fallback_prefix is None:
         # screenshot_ts 格式: "yyyyMMdd_HHMMSS"
         dt_obj = datetime.strptime(screenshot_ts, "%Y%m%d_%H%M%S")
-        fallback_prefix = dt_obj.strftime("%Y/%m/%d %H")
+        fallback_prefix = dt_obj.strftime("%Y/%m/%d %H") + "~"
 
     # 给所有 None 的消息填入兜底时间
     for m in messages:
